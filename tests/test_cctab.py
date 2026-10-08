@@ -93,7 +93,24 @@ class Money(Base):
         self.assertAlmostEqual(
             self.m.cost({"output_tokens": 1_000_000}, "claude-sonnet-5-5"), 10.0, places=6)
         self.assertAlmostEqual(
-            self.m.cost({"cache_read_input_tokens": 1_000_000}, "claude-sonnet-5-5"), 0.2, places=6)
+            self.m.cost({"cache_read_input_tokens": 1_000_000}, "claude-sonnet-5-5"), 0.10, places=6)
+
+    def test_haiku_55_tiered_by_prompt_size(self):
+        small = {"input_tokens": 50_000, "output_tokens": 1_000_000}
+        self.assertAlmostEqual(self.m.cost(small, "claude-haiku-5-5"),
+                               50_000 * 0.10 / 1e6 + 0.50, places=6)
+        # a prompt over 100k pays the 5x rates on every category
+        big = {"input_tokens": 150_000, "output_tokens": 1_000_000}
+        self.assertAlmostEqual(self.m.cost(big, "claude-haiku-5-5"),
+                               150_000 * 0.50 / 1e6 + 2.50, places=6)
+        # the threshold counts cache reads too, not just fresh input
+        cached = {"cache_read_input_tokens": 150_000}
+        self.assertAlmostEqual(self.m.cost(cached, "claude-haiku-5-5"),
+                               150_000 * 0.50 * 0.1 / 1e6, places=6)
+
+    def test_sonnet_55_cache_read(self):
+        read = {"cache_read_input_tokens": 1_000_000}
+        self.assertAlmostEqual(self.m.cost(read, "claude-sonnet-5-5"), 0.10, places=6)
 
     def test_cache_write_ttl(self):
         five = {"cache_creation_input_tokens": 1_000_000,

@@ -86,6 +86,7 @@ PRICES = {
     "claude-opus-4-7": (5.0, 25.0),
     "claude-opus-4-6": (5.0, 25.0),
     "claude-sonnet-5-5": (2.0, 10.0),
+    "claude-haiku-5-5": (0.10, 0.50),
     "claude-sonnet-5": (2.0, 10.0),
     "claude-sonnet-4-6": (3.0, 15.0),
     "claude-haiku-4-5": (1.0, 5.0),
@@ -110,7 +111,11 @@ READ_MULT = {
     "claude-fable-5-1": 0.025,
     "claude-mythos-5-1": 0.025,
     "claude-opus-5-5": 0.05,
+    "claude-sonnet-5-5": 0.05,
 }
+
+# haiku 5.5 charges 5x on a prompt over this many tokens, everything else is flat
+LONG_PROMPT = {"claude-haiku-5-5": (100_000, 5.0)}
 DEFAULT_READ_MULT = 0.1
 
 TITLE_PROMPT = (
@@ -490,8 +495,25 @@ def tally(rows, since):
     return res
 
 
+def prompt_size(t):
+    """everything the request sent, which is what the tiered price is read off"""
+    return (t.get("input_tokens", 0) + t.get("cache_creation_input_tokens", 0)
+            + t.get("cache_read_input_tokens", 0))
+
+
+def long_prompt_factor(model_id, t):
+    name = plain_name(model_id)
+    for key in sorted(LONG_PROMPT, key=len, reverse=True):
+        if name.startswith(key):
+            limit, factor = LONG_PROMPT[key]
+            return factor if prompt_size(t) > limit else 1.0
+    return 1.0
+
+
 def cost(t, model_id):
     pin, pout = price_for(model_id)
+    step = long_prompt_factor(model_id, t)
+    pin, pout = pin * step, pout * step
     # 1h cache writes cost 2x, 5m ones 1.25x. old transcripts have no split
     hour = (t.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0
     five = t.get("cache_creation_input_tokens", 0) - hour
