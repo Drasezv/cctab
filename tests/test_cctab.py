@@ -3,23 +3,25 @@
 import importlib.util
 import io
 import json
-import urllib.parse
 import os
 import re
 import sys
 import tempfile
 import unittest
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def load():
+def load(data_home=None):
     spec = importlib.util.spec_from_file_location(
         "notify", os.path.join(ROOT, "scripts", "notify.py"))
     mod = importlib.util.module_from_spec(spec)
     sys.modules["notify"] = mod
-    spec.loader.exec_module(mod)
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": data_home or home}, clear=True):
+        spec.loader.exec_module(mod)
     return mod
 
 
@@ -44,12 +46,14 @@ class Base(unittest.TestCase):
         self.m.api = lambda method, payload: (
             self.calls.append((method, payload)) or {"result": {"message_id": 1}})
         self.m.BOT_TOKEN = "test-token"
-        self.tmp = tempfile.mkdtemp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tmp = folder.name
         self.m.DATA = self.tmp
         self.m.STATE_FILE = os.path.join(self.tmp, "state.json")
         self.m.LOG_FILE = os.path.join(self.tmp, "log")
         self.m.SPEND_CACHE = os.path.join(self.tmp, "spend.json")
-        self.m.POLL_LOCK = os.path.join(self.tmp, "poll.lock")
+        self.m.STATE_LOCK = os.path.join(self.tmp, "state.lock")
         self.m.POLL_MUTEX = os.path.join(self.tmp, "poll.mutex")
 
     def transcript(self, rows):
@@ -87,7 +91,7 @@ class Money(Base):
             self.m.cost({"input_tokens": 1_000_000}, "claude-opus-5"), 5.0, places=6)
 
     def test_sonnet_55_price(self):
-        # $2/$10 with the standard 0.1x cache read
+        # $2/$10 with the discounted 0.05x cache read
         self.assertAlmostEqual(
             self.m.cost({"input_tokens": 1_000_000}, "claude-sonnet-5-5"), 2.0, places=6)
         self.assertAlmostEqual(
@@ -141,9 +145,9 @@ class Money(Base):
                 "cache_creation_input_tokens": 30, "cache_read_input_tokens": 9000}
         self.assertEqual(self.m.billable(turn), 60)
 
-    def test_unknown_model_falls_back(self):
+    def test_unknown_model_has_no_rate(self):
         turn = {"input_tokens": 1_000_000, "output_tokens": 0}
-        self.assertAlmostEqual(self.m.cost(turn, "claude-something-new"), 5.0, places=6)
+        self.assertIsNone(self.m.cost(turn, "claude-something-new"))
 
     def test_sonnet_versions(self):
         million_in = {"input_tokens": 1_000_000, "output_tokens": 0}
@@ -321,7 +325,7 @@ class Limits(Base):
 
 class Cooldown(Base):
     def test_muted_no_cooldown(self):
-        open(self.m.POLL_LOCK, "w").close()       # poll стоит в стороне
+        self.m.poll = lambda: None
         self.state["prefs"] = {"events": {"permission": False}}
         self.m.on_notification({"transcript_path": "", "session_id": "s",
                                 "message": "Claude needs your permission"})
@@ -370,12 +374,11 @@ class Approvals(Base):
         first = self.calls[0][1]["text"]
         self.assertIn("rm -rf /tmp/thing", first)
 
-    def test_newest_ask_wins(self):
-        self.m.take_poll_lock("older")
-        self.assertTrue(self.m.holds_poll_lock("older"))
-        self.m.take_poll_lock("newer")
-        self.assertFalse(self.m.holds_poll_lock("older"), "старый ждущий должен уступить")
-        self.assertTrue(self.m.holds_poll_lock("newer"))
+    def test_second_ask_stays_in_terminal(self):
+        with self.m.file_lock(self.m.POLL_MUTEX) as acquired:
+            self.assertTrue(acquired)
+            self.assertEqual(self.m.ask_and_wait("test", "newer"), "")
+        self.assertEqual(self.calls, [])
 
 
 class Summary(Base):
@@ -448,8 +451,45 @@ class Security(Base):
         self.assertTrue(self.m.from_owner(self.tap(1, 1, "p:allow:x")))
         self.assertFalse(self.m.from_owner(self.tap(999, 999, "p:allow:x")))
 
-    def test_owner_either_id(self):
-        self.assertTrue(self.m.from_owner(self.tap(999, 1, "p:allow:x")))
+    def test_remote_controls_require_both_chat_and_sender(self):
+        self.assertFalse(self.m.from_owner(self.tap(999, 1, "p:allow:x")))
+        self.assertFalse(self.m.from_owner(self.tap(1, -22, "p:allow:x")))
+        self.state["chat_id"] = "-22"
+        self.assertFalse(self.m.from_owner(self.tap(1, -22, "p:allow:x")))
+        self.assertEqual(self.m.ask_and_wait("test", "tag"), "")
+        self.assertEqual(self.calls, [])
+
+    def test_only_owner_can_enter_custom_minutes(self):
+        self.state["awaiting"] = "minutes"
+        self.m.handle_update({"message": {"chat": {"id": 2}, "from": {"id": 2}, "text": "1"}})
+        self.assertEqual(self.state["prefs"], {})
+        self.m.handle_update({"message": {"chat": {"id": 1}, "from": {"id": 1}, "text": "3"}})
+        self.assertEqual(self.state["prefs"]["min_seconds"], 180)
+
+    def test_pairing_does_not_downgrade_to_first_message(self):
+        self.state.clear()
+        self.m.CHAT_ID = ""
+        update = {"message": {"chat": {"id": 2}, "from": {"id": 2}, "text": "/start abc"}}
+        for cfg in ({}, {"pair_nonce": "abc", "pair_until": 0}, {"owner_id": "1"}):
+            self.m.saved_config = lambda cfg=cfg: cfg
+            self.m.handle_update(update)
+            self.assertNotIn("chat_id", self.state)
+        self.m.saved_config = lambda: {"pair_nonce": "abc", "pair_until": 9999999999}
+        self.m.handle_update(update)
+        self.assertEqual(self.state["chat_id"], "2")
+
+    def test_polling_requires_valid_start_even_with_pending_stranger_message(self):
+        self.state.clear()
+        self.m.CHAT_ID = ""
+        self.m.saved_config = lambda: {"pair_nonce": "Ok", "pair_until": 9999999999}
+        messages = [{"message": {"chat": {"id": 7}, "from": {"id": 7}, "text": "hi"}}]
+        from unittest.mock import patch
+        def updates(*args, **kwargs):
+            return io.BytesIO(json.dumps({"ok": True, "result": messages}).encode())
+        with patch.object(self.m.urllib.request, "urlopen", updates):
+            self.assertEqual(self.m.chat_id(), "")
+            messages.append({"message": {"chat": {"id": 1}, "from": {"id": 1}, "text": "/start Ok"}})
+            self.assertEqual(self.m.chat_id(), "1")
 
     def test_no_owner(self):
         self.state["chat_id"] = ""
@@ -492,13 +532,14 @@ class EndToEnd(unittest.TestCase):
 
     def setUp(self):
         self.m = load()
-        self.tmp = tempfile.mkdtemp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tmp = folder.name
         self.m.DATA = self.tmp
         self.m.STATE_FILE = os.path.join(self.tmp, "state.json")
-        self.m.STATE_LOCK = os.path.join(self.tmp, "state.lock")
         self.m.LOG_FILE = os.path.join(self.tmp, "log")
         self.m.SPEND_CACHE = os.path.join(self.tmp, "spend.json")
-        self.m.POLL_LOCK = os.path.join(self.tmp, "poll.lock")
+        self.m.STATE_LOCK = os.path.join(self.tmp, "state.lock")
         self.m.POLL_MUTEX = os.path.join(self.tmp, "poll.mutex")
         self.m.LIMITS_CACHE = os.path.join(self.tmp, "limits.json")
         self.m.PROJECTS_ROOT = os.path.join(self.tmp, "projects")
@@ -513,8 +554,6 @@ class EndToEnd(unittest.TestCase):
             return {"result": {"message_id": len(self.posted)}}
 
         self.m.api = fake_api
-        self.m.limits = lambda *a: {}
-        self.m.window_cost = lambda *a: 0.0
 
         def fake_urlopen(url, **kw):
             target = getattr(url, "full_url", url)
@@ -527,6 +566,7 @@ class EndToEnd(unittest.TestCase):
                     {"ok": True, "result": {"message_id": len(self.posted)}}).encode())
             return io.BytesIO(json.dumps({"ok": True, "result": self.updates}).encode())
 
+        self.addCleanup(setattr, self.m.urllib.request, "urlopen", self.m.urllib.request.urlopen)
         self.m.urllib.request.urlopen = fake_urlopen
 
     def transcript(self, minutes_ago, tokens=50000, error=False):
@@ -617,6 +657,7 @@ class EndToEnd(unittest.TestCase):
 
     def test_first_hello(self):
         self.m.CHAT_ID = ""
+        self.m.saved_config = lambda: {"owner_id": "4242"}
         self.updates = [{"update_id": 1, "message": {
             "text": "hi", "chat": {"id": 4242},
             "from": {"id": 4242, "language_code": "ru"}}}]

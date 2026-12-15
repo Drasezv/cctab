@@ -1,7 +1,7 @@
 {
   "name": "cctab",
-  "version": "0.4.1",
-  "description": "Telegram push when a long Claude Code task finishes, carrying what it cost and how much of your rate limit it burned. Approve permission prompts with two buttons. Tune it from your phone.",
+  "version": "0.5.0",
+  "description": "Telegram push when a long Claude Code task finishes, with estimated API cost and reported limits. Approve permission prompts with two buttons. Tune it from your phone.",
   "author": {
     "name": "Drasezv"
   },
@@ -26,7 +26,7 @@
     "chat_id": {
       "type": "string",
       "title": "Telegram chat ID (optional)",
-      "description": "Leave empty. Send your bot any message and cctab picks this up by itself."
+      "description": "Leave empty for setup pairing, or set your private Telegram chat ID."
     },
     "min_seconds": {
       "type": "string",

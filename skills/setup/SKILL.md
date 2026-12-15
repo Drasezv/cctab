@@ -47,16 +47,17 @@ dresses the bot, and has the bot write to them.
 
 - `BOT @name`, `DRESSED ...`, `CONNECTED`: done. The bot has already written to
   them in Telegram. Nothing else arrives until a task runs past 30 minutes;
-  `/settings` in the bot changes that, `/spend` shows the cost per tab.
+  `/settings` in the bot changes that, `/spend` shows estimated API cost per tab.
 - `START` then `EXPIRED`: Telegram would not let the bot write first. Tell them
   to open @name, press Start, then run `setup.py pair`.
 - `EXPIRED` alone: nobody confirmed the window. Say the link ran out and that
   typing cctab again gives a fresh one. Stop.
 - `PAIR <url>`: an older path that needs a Start link. Go to "Start link".
 - `UNREACHABLE` followed by three lines for @BotFather: the manager did not
-  answer. Show those lines. When they send the token, pass it on stdin, never as
-  an argument, since an argument shows up in `ps` and shell history:
-  `echo "<token>" | setup.py -`. It prints `BOT` and `PAIR`; go to "Start link".
+  answer. Show those lines. Ask them to run `setup.py -` locally and supply the
+  token on stdin. Keep it out of chat, command arguments and shell history.
+  It prints `BOT` and `PAIR`. Go to "Start link".
+- `WEBHOOK`: stop. Recommend a dedicated bot and keep the existing webhook intact.
 - `BAD_TOKEN`: say what it says, do not guess why.
 
 ## Start link
@@ -79,8 +80,15 @@ need `use_usage_api` instead.
 Off by default, and they stay off unless the user turns them on in `/settings`
 under Messages. Two things to say before they do. While cctab waits for a tap,
 Claude Code waits too, up to a minute per prompt. And nothing can be typed into
-a session from Telegram, only yes or no, but anyone with that chat can approve
-a command.
+a session from Telegram, only yes or no, and only the paired private account can approve
+a command. Group chats cannot use the controls.
 
 They run on the `PermissionRequest` hook, read at startup. Installed inside a
 running session, they start working after a restart. Say so, or it looks broken.
+
+
+## Removal
+
+Before uninstalling the plugin or deleting its config, run
+`setup.py --unstatusline` if the wrapper was installed. Check the result.
+A changed statusline is left alone.

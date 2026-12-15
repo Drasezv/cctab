@@ -4,14 +4,35 @@
 
 [![tests](https://github.com/Drasezv/cctab/actions/workflows/tests.yml/badge.svg)](https://github.com/Drasezv/cctab/actions/workflows/tests.yml) [![license](https://img.shields.io/github/license/Drasezv/cctab)](LICENSE)
 
-Telegram message when a long Claude Code task finishes, with the cost and how
-much of the rate limit it used.
+Get a Telegram message when a long Claude Code task finishes. See its
+estimated API cost alongside the reported five-hour and weekly limits.
 
-<img src="docs/task-done.png" alt="A finished task in Telegram" width="440">
+<img src="docs/task-done.png" alt="Earlier cctab task notification" width="440">
 
-The dollar figure is what those tokens cost at Anthropic's API rates. On a
-subscription you are not billed per token, so treat it as a comparison number
-between tabs, not a charge.
+## Reading the numbers
+
+- **Tokens** counts input, cache writes and output across the main transcript
+  and its subagents. Cache reads appear separately. A repeated request ID
+  contributes its latest counters once. A partial update keeps the preceding
+  values for omitted counters. In `/spend`, copies of a request in multiple
+  sessions count toward the first transcript in sorted path order. Older transcripts without request
+  IDs fall back to message ID, then row UUID. Anonymous rows count separately.
+- **API ≈** uses standard [Anthropic token rates](https://platform.claude.com/docs/en/about-claude/pricing)
+  per request. The model, cache lifetime and Haiku 5.5 input tier matter.
+  Writes without a lifetime use the five-minute rate. Unknown models or
+  conflicting cache totals leave the affected estimate blank. In that case
+  `/spend` shows a subtotal only for fully priced tabs. Provider
+  markups, fast mode, tool fees, discounts and custom rates are outside this estimate.
+- **5 hours / Week** are reported account percentages. A task's share cannot be
+  inferred from token prices. **Gateway** appears only if the
+  [status line](https://code.claude.com/docs/en/statusline#spend-limit-fields)
+  reports a spend limit. Its optional dollar figures may lag the percentage.
+- For actual subscription usage credits, check
+  [`/usage`](https://code.claude.com/docs/en/costs#check-your-usage-credits-spend)
+  in Claude Code. cctab cannot see a personal credit balance from transcripts.
+
+Screenshots show the earlier layout. The current version omits the inferred
+share of the five-hour limit.
 
 ## Compared to other notifiers
 
@@ -33,7 +54,7 @@ Python.
 |---|---|---|
 | Says a long task finished | yes | no |
 | Cost, unprompted | yes | no |
-| Rate limit left | yes | no |
+| Rate limit usage | yes | no |
 | Cost per tab | yes | no |
 | Silent on short tasks | yes | n/a |
 | Settings from the phone | yes | no |
@@ -95,7 +116,10 @@ normal; `/settings` in the bot lowers that. In the VS Code extension the rate
 limit numbers need `use_usage_api`, see [Rate limits](#rate-limits). If the link ever fails,
 Claude falls back to the old way through @BotFather.
 
-The token goes to `~/.cctab/config.json`, readable only by you.
+The token goes to `~/.cctab/config.json` with private file permissions.
+Use a dedicated bot. Setup stops if it finds an existing webhook. When
+switching bots, clear any explicit plugin chat ID first. Plugin options
+override settings saved by setup.
 
 ## The rest of the messages
 
@@ -139,7 +163,7 @@ Plugin settings, for the things you set once:
 | Option | Default | |
 |---|---|---|
 | `bot_token` | none | Filled in by setup; from @BotFather only if the link fails |
-| `chat_id` | auto | Taken from your first message to the bot |
+| `chat_id` | auto | Use a private chat ID or pair through setup |
 | `min_seconds` | 1800 | Starting threshold, changeable from the phone |
 | `statusline_command` | none | Your statusline, run after ours |
 | `use_usage_api` | off | Undocumented usage endpoint |
@@ -153,19 +177,32 @@ Once on, a permission request arrives with the command and two buttons. Tap one
 and the session continues. While it waits, Claude Code waits too, up to a
 minute, then the prompt goes to the terminal. That pause is why it ships off.
 
-Nothing can be typed into a session from Telegram, only yes or no to what Claude
-Code asked, and only from your own chat. Someone with your chat cannot write a
-command, but can approve one.
+Menu changes and approvals require the paired private chat and its matching
+sender. Keep control of your Telegram account. A group configured manually can
+receive notifications but cannot approve requests. For an unpaired manual bot,
+use the setup link before it expires or set a private chat ID explicitly.
+An ordinary message cannot claim an unpaired bot. Only one request at a
+time can wait for Telegram. Concurrent prompts stay in the terminal, as do
+requests without a displayable command, file, URL or query, and commands
+that would need truncation or redaction. File prompts show the path only.
+Check the full diff in your terminal before approving an edit.
+
+The bot checks for commands when hooks run. It does not run a background
+server. A repeated notice for the same event in the same session is muted
+for 60 seconds after Telegram confirms delivery.
 
 Questions are different. A hook returns yes or no, so when Claude asks you to
 pick an option, cctab can only say it is waiting.
 
 ## What leaves your machine
 
-Only the messages, only to your bot, no server in between. A message can carry
+The managed setup uses the remote bot manager to provision a bot and deliver
+its token. After setup, notifications go directly to the Telegram Bot API.
+A message can carry
 the tab name, the last ~700 characters of the answer, an error, the command
-waiting for approval, and on `/spend` your tab names across projects. Anything
-shaped like a key or password is blanked first.
+waiting for approval, and on `/spend` your tab names across projects. Common key and password
+patterns are filtered. Redaction can miss secrets. Keep sensitive data out of
+commands, titles and answers when forwarding notifications.
 
 Telegram bot chats are not end-to-end encrypted.
 
@@ -175,15 +212,19 @@ for the limits.
 
 ## Uninstall
 
+If you installed the statusline wrapper, run `python3 scripts/setup.py --unstatusline`
+from the plugin directory before uninstalling. This restores the saved settings
+only while the wrapper is still selected. Older versions saved just the command.
+
 ```
 /plugin uninstall cctab
 ```
 
-Delete `~/.cctab`, it holds the token. If you wired the statusline, put your old
-command back in `~/.claude/settings.json`; it is saved as `statusline_command`
-in `~/.cctab/config.json`.
+After checking the statusline, delete `~/.cctab` to remove the token, settings and caches.
 
-Python 3.8+, nothing else. Tested on 3.9 and 3.10. Approvals need a Claude Code
+Run the offline tests with `python3 -m unittest discover -s tests -v`.
+
+Tested with Python 3.10, 3.12, 3.13 and 3.14. QR images require the optional `qrcode` package. Approvals need a Claude Code
 with the `PermissionRequest` hook.
 
 MIT. [Drasezv](https://github.com/drasezv)

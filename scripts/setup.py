@@ -4,8 +4,10 @@ import json
 import os
 import re
 import secrets
+import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -41,7 +43,7 @@ def whoami(token):
         body = json.loads(urllib.request.urlopen(
             f"{TELEGRAM_API}{token}/getMe", timeout=10).read())
     except Exception as err:
-        return "", str(err)
+        return "", str(err).replace(token, "[redacted]")
     if not body.get("ok"):
         return "", body.get("description", "token refused")
     return (body.get("result") or {}).get("username", ""), ""
@@ -57,20 +59,55 @@ def webhook_blocks_us(token):
     return ((body.get("result") or {}).get("url") or "")
 
 
-def remember(token):
-    """save token to config.json"""
-    os.makedirs(DATA, mode=0o700, exist_ok=True)
-    path = os.path.join(DATA, "config.json")
+def read_object(path):
+    """Missing files are empty. Invalid files must never be overwritten."""
     try:
-        saved = json.load(open(path))
-    except Exception:
-        saved = {}
+        with open(path, encoding="utf-8") as f:
+            value = json.load(f)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+    return value
+
+
+def write_object(path, value):
+    """Replace atomically using a private, unique temporary file."""
+    # Preserve a user's symlink to a dotfiles-managed settings file.
+    path = os.path.realpath(path)
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".cctab-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f, indent=2, ensure_ascii=False, allow_nan=False)
+            f.write("\n")
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def remember(token):
+    """Save token without discarding unrelated settings."""
+    saved = read_object(os.path.join(DATA, "config.json"))
+    if saved.get("bot_token") and saved["bot_token"] != token:
+        # A new bot has its own update offsets and pairing identity. Never send
+        # its notifications to the previous bot's chat by accident.
+        state_path = os.path.join(DATA, "state.json")
+        st = read_object(state_path)
+        for key in ("chat_id", "tg_lang", "offset", "queued", "approvals",
+                    "menu_id", "awaiting", "view", "last_notify", "limit_alerts",
+                    "notice_times"):
+            st.pop(key, None)
+        write_object(state_path, st)
+        for key in ("owner_id", "chat_id", "pair_nonce", "pair_until", "create_code",
+                    "create_until"):
+            saved.pop(key, None)
     saved["bot_token"] = token
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(saved, f)
-    os.replace(tmp, path)
-    os.chmod(path, 0o600)
+    save_config(saved)
 
 
 MANAGER = "cctab_manager_bot"
@@ -101,7 +138,7 @@ def claim(code, until):
 
 AVATAR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "avatar.jpg")
 COMMANDS = [("settings", "thresholds, messages, spend"),
-            ("spend", "what every tab cost")]
+            ("spend", "API estimates by tab")]
 
 
 def call(token, method, payload):
@@ -139,12 +176,12 @@ def dress_up(token):
         done.append("name")
     if call(token, "setMyShortDescription", {
             "short_description": "Says when a long Claude Code task is done, "
-                                 "and what it cost."}):
+                                 "with an API cost estimate."}):
         done.append("blurb")
     if call(token, "setMyDescription", {
             "description": "I write here when a task in Claude Code has been "
                            "running long enough to be worth telling you about: "
-                           "what it was, what it cost, and how much of your rate "
+                           "what it was, its API estimate, and how much of your rate "
                            "limit is left. Send /settings to change any of that."}):
         done.append("about")
     if call(token, "setMyCommands", {"commands": json.dumps(
@@ -158,27 +195,17 @@ def dress_up(token):
 CREATE_TTL = 180         # обе ссылки живут три минуты, дальше пишем, что истекли
 PAIRING_TTL = 180
 GREETING = ("cctab is connected. I'll write here when a Claude Code task runs "
-            "past 30 minutes, with what it cost. /settings changes that.")
+            "past 30 minutes, with an API estimate. /settings changes that.")
 GREETING_RU = ("cctab подключён. Напишу сюда, когда задача в Claude Code идёт "
-               "дольше 30 минут, и сколько она стоила. /settings, чтобы поменять.")
+               "дольше 30 минут, с оценкой цены по API. /settings, чтобы поменять.")
 
 
 def config():
-    try:
-        with open(os.path.join(DATA, "config.json")) as f:
-            return json.load(f)
-    except Exception:
-        return {}
+    return read_object(os.path.join(DATA, "config.json"))
 
 
 def save_config(cfg):
-    os.makedirs(DATA, mode=0o700, exist_ok=True)
-    path = os.path.join(DATA, "config.json")
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(cfg, f)
-    os.replace(tmp, path)
-    os.chmod(path, 0o600)
+    write_object(os.path.join(DATA, "config.json"), cfg)
 
 
 def save_qr(text, name):
@@ -190,7 +217,7 @@ def save_qr(text, name):
     os.makedirs(DATA, mode=0o700, exist_ok=True)
     base = name.rsplit(".", 1)[0]
     for old in os.listdir(DATA):
-        if old.startswith(base) and old.endswith(".png"):
+        if re.fullmatch(re.escape(base) + r"-[0-9a-f]{8}\.png", old):
             os.remove(os.path.join(DATA, old))
     # a new name every time: Preview reopens a path it already has and shows
     # the old picture, so people scanned a code for a bot that already existed
@@ -203,19 +230,11 @@ def save_qr(text, name):
 
 def save_chat(chat, lang):
     path = os.path.join(DATA, "state.json")
-    try:
-        with open(path) as f:
-            st = json.load(f)
-    except Exception:
-        st = {}
+    st = read_object(path)
     st["chat_id"] = str(chat)
     if lang:
         st["tg_lang"] = lang
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(st, f)
-    os.replace(tmp, path)
-    os.chmod(path, 0o600)
+    write_object(path, st)
 
 
 def wait_for_start(token, nonce, until, owner=""):
@@ -229,12 +248,14 @@ def wait_for_start(token, nonce, until, owner=""):
         for update in body.get("result", []):
             message = update.get("message") or {}
             sender = str((message.get("from") or {}).get("id") or "")
+            chat = (message.get("chat") or {}).get("id")
+            if not sender.isdecimal() or str(chat) != sender:
+                continue
             if owner:
                 if sender != owner:
                     continue             # only the person who created the bot
             elif (message.get("text") or "").strip() != f"/start {nonce}":
                 continue
-            chat = (message.get("chat") or {}).get("id")
             lang = (message.get("from") or {}).get("language_code") or ""
             save_chat(chat, lang)
             call(token, "sendMessage", {
@@ -262,81 +283,106 @@ def print_botfather():
     print("  cctab notifications")
     print(f"  {suggest()}\n")
     print("It replies with a token. Pass it on stdin:")
-    print('  echo "<token>" | setup.py -')
+    print("  setup.py -")
 
 
 def arm_pairing():
-    """one-shot payload for the link, so a stranger cannot claim the chat"""
-    os.makedirs(DATA, mode=0o700, exist_ok=True)
-    path = os.path.join(DATA, "config.json")
-    try:
-        saved = json.load(open(path))
-    except Exception:
-        saved = {}
+    """One-shot payload for the link."""
+    saved = read_object(os.path.join(DATA, "config.json"))
     nonce = secrets.token_urlsafe(9)
     saved["pair_nonce"] = nonce
     saved["pair_until"] = int(time.time()) + PAIRING_TTL
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(saved, f)
-    os.replace(tmp, path)
-    os.chmod(path, 0o600)
+    save_config(saved)
     return nonce
 
 
 SETTINGS = os.path.expanduser("~/.claude/settings.json")
-# path changes with every plugin version, so take it from __file__
 WRAPPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "statusline.py")
 
 
 def saved_statusline():
     try:
-        return json.load(open(os.path.join(DATA, "config.json"))).get("statusline_command", "")
-    except Exception:
+        return read_object(os.path.join(DATA, "config.json")).get("statusline_command", "")
+    except (OSError, ValueError):
         return ""
 
 
+def wrapper_command(path):
+    return shlex.quote(os.path.abspath(os.path.expanduser(path)))
+
+
+def is_wrapper(command, path=None):
+    """Recognize only a standalone cctab wrapper, including older plugin paths."""
+    if not isinstance(command, str):
+        return False
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return False
+    if len(parts) != 1:
+        return False
+    candidate = os.path.expanduser(parts[0])
+    if path and os.path.abspath(candidate) == os.path.abspath(os.path.expanduser(path)):
+        return True
+    parts = os.path.normpath(candidate).split(os.sep)
+    return (len(parts) >= 3 and parts[-2:] == ["scripts", "statusline.py"]
+            and any(p.lower() == "cctab" for p in parts[:-2]))
+
+
 def wire_statusline(wrapper_path):
-    """put our wrapper in statusLine, remember the old one"""
-    try:
-        with open(SETTINGS) as f:
-            cfg = json.load(f)
-    except FileNotFoundError:
-        cfg = {}
-    except Exception as err:
-        return f"settings.json is unreadable ({err}), left alone"
-
-    if not os.path.exists(os.path.expanduser(wrapper_path)):
+    """Preserve the complete previous statusLine before installing our wrapper."""
+    if not os.path.isfile(os.path.expanduser(wrapper_path)):
         return f"no such file: {wrapper_path}. Nothing was changed."
-    current = cfg.get("statusLine") or {}
-    existing = (current.get("command") or "").strip()
-    if wrapper_path in existing:
-        return "already in place"
-    if "statusline.py" in existing and "cctab" in existing:
-        # a wrapper from an older install: swap it, do not chain into it
-        existing = saved_statusline() or ""
-
-    path = os.path.join(DATA, "config.json")
     try:
-        saved = json.load(open(path))
-    except Exception:
-        saved = {}
-    if existing:
-        saved["statusline_command"] = existing
-    os.makedirs(DATA, mode=0o700, exist_ok=True)
-    tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(saved, f)
-    os.replace(tmp, path)
+        cfg = read_object(SETTINGS)
+        saved = read_object(os.path.join(DATA, "config.json"))
+        current = cfg.get("statusLine")
+        if current is not None and not isinstance(current, dict):
+            return "invalid statusLine, left alone"
+        existing = (current or {}).get("command", "")
+        if not isinstance(existing, str):
+            return "invalid statusLine command, left alone"
+        if existing in (wrapper_command(wrapper_path), os.path.abspath(os.path.expanduser(wrapper_path))):
+            return "already in place"
+        if not is_wrapper(existing):
+            # Store the entire object, including non-command options.
+            saved["statusline_previous"] = current
+            saved["statusline_command"] = existing
+        elif "statusline_previous" not in saved:
+            # Older versions recorded only the command.
+            old = saved.get("statusline_command", "")
+            saved["statusline_previous"] = ({"type": "command", "command": old}
+                                             if old else None)
+        save_config(saved)
+        cfg["statusLine"] = {"type": "command", "command": wrapper_command(wrapper_path)}
+        write_object(SETTINGS, cfg)
+        return ("wired, and your old statusline still runs after ours"
+                if saved.get("statusline_command") else "wired")
+    except (OSError, ValueError, TypeError) as err:
+        return f"statusline left alone ({err})"
 
-    cfg["statusLine"] = {"type": "command", "command": wrapper_path}
-    tmp = SETTINGS + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, SETTINGS)
-    return ("wired, and your old statusline still runs after ours"
-            if existing else "wired")
+
+def unwire_statusline(wrapper_path=WRAPPER):
+    """Restore only our own wrapper, leaving subsequent user edits intact."""
+    try:
+        cfg = read_object(SETTINGS)
+        current = cfg.get("statusLine")
+        if not isinstance(current, dict) or not is_wrapper(current.get("command"), wrapper_path):
+            return "not wired, left alone"
+        saved = read_object(os.path.join(DATA, "config.json"))
+        if "statusline_previous" in saved:
+            previous = saved["statusline_previous"]
+        else:
+            old = saved.get("statusline_command", "")
+            previous = {"type": "command", "command": old} if old else None
+        if previous is None:
+            cfg.pop("statusLine", None)
+        else:
+            cfg["statusLine"] = previous
+        write_object(SETTINGS, cfg)
+        return "restored"
+    except (OSError, ValueError, TypeError) as err:
+        return f"statusline left alone ({err})"
 
 
 def pair_link(token, username, want_qr):
@@ -362,7 +408,8 @@ def finish(token, want_qr, link=True):
         return 1
     hooked = webhook_blocks_us(token)
     if hooked:
-        print(f"WEBHOOK {hooked} eats our updates, remove it with deleteWebhook")
+        print("WEBHOOK existing webhook prevents polling. Remove it only if this bot is dedicated to cctab.")
+        return 1
     remember(token)
     print(f"BOT @{username}")
     dressed = dress_up(token)
@@ -378,6 +425,10 @@ def main():
     want_qr = "--qr" in args
     args = [a for a in args if a != "--qr"]
     step = args[0] if args else "status"
+
+    if step == "--unstatusline":
+        print(unwire_statusline(args[1] if len(args) > 1 else WRAPPER))
+        return 0
 
     if step == "--statusline":
         print(wire_statusline(args[1] if len(args) > 1 else WRAPPER))
@@ -471,9 +522,16 @@ def main():
 
     if step == "-":
         # an argument is visible in `ps` and lands in the shell history
+        if sys.stdin.isatty():
+            from getpass import getpass
+            return finish(getpass("Bot token: ").strip(), want_qr)
         return finish(sys.stdin.readline().strip(), want_qr)
     return finish(step, want_qr)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, TypeError) as err:
+        print(f"SETUP_ERROR {err}", file=sys.stderr)
+        sys.exit(1)
